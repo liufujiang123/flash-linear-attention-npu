@@ -124,7 +124,7 @@ private:
     __aicore__ inline void ProcessPerHead()
     {
         using namespace A5PrepareSignal;
-        bool initialized[2] = {};
+        bool initialized[Shape::kA5FourHeadGroup] = {};
         const uint32_t total = TotalWorkItems(args_.tiling);
         for (uint32_t work = workgroup_; work < total; work += coreCount_) {
             uint32_t globalChunk = 0, partition = 0;
@@ -139,31 +139,53 @@ private:
             const uint32_t heads = end - begin;
             for (uint32_t head = 0; head < heads; ++head) {
                 if (!initialized[head]) {
-                    AscendC::CrossCoreSetFlag<0x4, PIPE_FIX>(head * kAivStride + kSlotFree);
+                    AscendC::CrossCoreSetFlag<0x4, PIPE_FIX>(CubeFlag(kSlotFree, head));
                     initialized[head] = true;
                 }
             }
 
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(scoreLaneFree_);
             for (uint32_t head = 0; head < heads; ++head) {
-                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(head * kAivStride + kPayloadReady);
+                if (head == Shape::kHeadsPerGroup) {
+                    WaitForL1Reads();
+                }
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(CubeFlag(kPayloadReady, head));
                 StageC2(chunk, head);
-                AscendC::CrossCoreSetFlag<0x4, PIPE_FIX>(head * kAivStride + kScoreReady);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_FIX>(CubeFlag(kScoreReady, head));
             }
-            for (uint32_t head = 0; head < heads; ++head) {
-                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(head * kAivStride + kPayloadReady);
-                StageC4(chunk, head);
-                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE2>(head * kAivStride + kV3Consumed);
+            if (heads > Shape::kHeadsPerGroup) {
+                // V3 for the first pair can be ready while the second C2 is
+                // still reading the reused score lanes.
+                WaitForL1Reads();
             }
-            for (uint32_t head = 0; head < heads; ++head) {
-                StageC5(chunk, begin + head, head);
+            for (uint32_t first = 0; first < heads; first += Shape::kHeadsPerGroup) {
+                const uint32_t limit = first + Shape::kHeadsPerGroup;
+                const uint32_t last = heads < limit ? heads : limit;
+                for (uint32_t head = first; head < last; ++head) {
+                    AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(CubeFlag(kPayloadReady, head));
+                    StageC4(chunk, head);
+                    AscendC::CrossCoreSetFlag<0x4, PIPE_MTE2>(CubeFlag(kV3Consumed, head));
+                }
+                for (uint32_t head = first; head < last; ++head) {
+                    StageC5(chunk, begin + head, head);
+                }
+                for (uint32_t head = first; head < last; ++head) {
+                    AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(CubeFlag(kPayloadReady, head));
+                }
+                StageC7(chunk, begin, heads, first / Shape::kHeadsPerGroup, kSlotFree);
+                if (last < heads) {
+                    // C7 still reads Akk from the first pair's L1 lanes.
+                    WaitForL1Reads();
+                }
             }
-            for (uint32_t head = 0; head < heads; ++head) {
-                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(head * kAivStride + kPayloadReady);
-            }
-            StageC7(chunk, begin, heads, 0, kSlotFree);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(scoreLaneFree_);
         }
+    }
+
+    __aicore__ inline void WaitForL1Reads()
+    {
+        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(scoreLaneFree_);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(scoreLaneFree_);
     }
 
     __aicore__ inline uint32_t ActiveSubChunks(uint32_t validRows) const
@@ -175,14 +197,13 @@ private:
     __aicore__ inline void StageC2(const ChunkRange &chunk,
                                    uint32_t localHead)
     {
-        const uint64_t slot = WorkspaceSlotBase(
-            workgroup_, localHead, Workspace::kArch22WorkgroupStride,
-            Workspace::kArch22SlotStride);
+        const uint64_t slot = PrepareSlotBase(args_.tiling, workgroup_, localHead);
         AscendC::GlobalTensor<float> payload;
         payload.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
             args_.workspace + slot + Workspace::kPayload));
+        const uint32_t lane = localHead % Shape::kHeadsPerGroup;
         auto l1Bytes = l1Buf_.Get<uint8_t>();
-        auto scoreL1 = l1Bytes[L1::kHeadLane[localHead]].template ReinterpretCast<float>();
+        auto scoreL1 = l1Bytes[L1::kHeadLane[lane]].template ReinterpretCast<float>();
         auto l0A = l0ABuf_.Get<float>();
         auto l0B = l0BBuf_.Get<float>();
         auto l0C = l0CBuf_.Get<float>();
@@ -264,10 +285,7 @@ private:
                 rows = Shape::kSubChunkRows;
             }
             if (directRawScore) {
-                // V1 drains its last read of this region before C2 starts.
-                // The first AIV TPipe allocation starts at byte zero.
-                constexpr uint32_t rawBase =
-                    Arch22Ub::kPrivateBase[0] + Arch22Ub::kV3CompactRaw;
+                const uint32_t rawBase = A5RawScoreOffset(args_.tiling, localHead);
                 AscendC::LocalTensor<float> rawUb(AscendC::TPosition::VECCALC,
                     rawBase + stackedBand * sizeof(float), 2 * Shape::kSubChunkRows * n);
                 AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> fix{};
@@ -277,7 +295,7 @@ private:
                 fix.dstStride = n;
                 fix.quantPre = QuantMode_t::NoQuant;
                 fix.dualDstCtl = 0;
-                fix.subBlockId = localHead;
+                fix.subBlockId = localHead % Shape::kAivPerAic;
                 AscendC::Fixpipe<float, float, kFixpipeRawScoreToUb>(rawUb, l0C, fix);
             } else if (rows == Shape::kSubChunkRows) {
                 auto fix = AscendC::FixpipeParamsV220(
@@ -310,11 +328,10 @@ private:
     __aicore__ inline void StageC4(const ChunkRange &chunk,
                                    uint32_t localHead)
     {
-        const uint64_t slot = WorkspaceSlotBase(
-            workgroup_, localHead, Workspace::kArch22WorkgroupStride,
-            Workspace::kArch22SlotStride);
+        const uint64_t slot = PrepareSlotBase(args_.tiling, workgroup_, localHead);
+        const uint32_t lane = localHead % Shape::kHeadsPerGroup;
         auto l1Bytes = l1Buf_.Get<uint8_t>();
-        auto akkL1 = l1Bytes[L1::kHeadLane[localHead] + Arch22L1::kAkkInHeadLane]
+        auto akkL1 = l1Bytes[L1::kHeadLane[lane] + Arch22L1::kAkkInHeadLane]
                          .template ReinterpretCast<float>();
         AscendC::GlobalTensor<float> akkSource;
         akkSource.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
@@ -339,12 +356,12 @@ private:
         AscendC::GlobalTensor<float> payload;
         payload.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
             args_.workspace + slot + Workspace::kPayload));
-        auto bL1 = l1Bytes[L1::kHeadLane[localHead]].template ReinterpretCast<float>();
-        auto x0L1 = l1Bytes[L1::kX0 + localHead * L1::kQuadrantStride]
+        auto bL1 = l1Bytes[L1::kHeadLane[lane]].template ReinterpretCast<float>();
+        auto x0L1 = l1Bytes[L1::kX0 + lane * L1::kQuadrantStride]
                         .template ReinterpretCast<float>();
-        auto negX1L1 = l1Bytes[L1::kNegX1 + localHead * L1::kQuadrantStride]
+        auto negX1L1 = l1Bytes[L1::kNegX1 + lane * L1::kQuadrantStride]
                            .template ReinterpretCast<float>();
-        auto tL1 = l1Bytes[L1::kT + localHead * L1::kQuadrantStride]
+        auto tL1 = l1Bytes[L1::kT + lane * L1::kQuadrantStride]
                        .template ReinterpretCast<float>();
         AscendC::GlobalTensor<float> tRelay;
         tRelay.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
@@ -413,10 +430,10 @@ private:
             AscendC::Fixpipe<float,float,AscendC::CFG_ROW_MAJOR>(snapshot,l0C,nd);
         }
         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(fixToM_);
-        AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(fixToMte2_[localHead]);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(fixToMte2_[localHead]);
+        AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(fixToMte2_[lane]);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(fixToMte2_[lane]);
         AscendC::DataCopy(tL1, tRelay, AscendC::DataCopyParams(1, 128, 0, 0));
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(tReady_[localHead]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(tReady_[lane]);
     }
 
     __aicore__ inline void StageC5(const ChunkRange &chunk, uint32_t valueHead,
@@ -425,12 +442,13 @@ private:
         if (chunk.validRows <= 32) {
             return;
         }
+        const uint32_t lane = localHead % Shape::kHeadsPerGroup;
         auto l1Bytes = l1Buf_.Get<uint8_t>();
-        auto negX1L1 = l1Bytes[L1::kNegX1 + localHead * L1::kQuadrantStride]
+        auto negX1L1 = l1Bytes[L1::kNegX1 + lane * L1::kQuadrantStride]
                            .template ReinterpretCast<float>();
-        auto tL1 = l1Bytes[L1::kT + localHead * L1::kQuadrantStride]
+        auto tL1 = l1Bytes[L1::kT + lane * L1::kQuadrantStride]
                        .template ReinterpretCast<float>();
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(tReady_[localHead]);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(tReady_[lane]);
 
         // Akk[32:M,0:32] = negX1[32:M,0:32] @ T[32,32]。
         auto l0A = l0ABuf_.Get<float>();
@@ -457,14 +475,12 @@ private:
 
         const uint32_t bottomRows = chunk.validRows - 32;
         // FP32 结果经 GM ND 转为 L1 NZ，保留 V3 已写入的两个对角块。
-        const uint64_t slot = WorkspaceSlotBase(
-            workgroup_, localHead, Workspace::kArch22WorkgroupStride,
-            Workspace::kArch22SlotStride);
+        const uint64_t slot = PrepareSlotBase(args_.tiling, workgroup_, localHead);
         AscendC::GlobalTensor<float> akkSource;
         akkSource.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(
             args_.workspace + slot + Workspace::kArch22AkkFp32));
         auto l1Fix = AscendC::FixpipeParamsV220(32, 32, 32, 64, false);
-        auto akkL1 = l1Bytes[L1::kHeadLane[localHead] + Arch22L1::kAkkInHeadLane]
+        auto akkL1 = l1Bytes[L1::kHeadLane[lane] + Arch22L1::kAkkInHeadLane]
                          .template ReinterpretCast<float>();
         AscendC::Fixpipe<float, float, AscendC::CFG_ROW_MAJOR>(
             akkSource[32 * 64], l0C, l1Fix);
@@ -476,8 +492,8 @@ private:
                 (static_cast<uint64_t>(currentWork_)*2+localHead)*0x7000+0x3000));
             AscendC::Fixpipe<float,float,AscendC::CFG_ROW_MAJOR>(snapshot[32*64],l0C,l1Fix);
         }
-        AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(fixToMte2_[localHead]);
-        AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(fixToMte2_[localHead]);
+        AscendC::SetFlag<AscendC::HardEvent::FIX_MTE2>(fixToMte2_[lane]);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE2>(fixToMte2_[lane]);
         AscendC::Nd2NzParams akkCopy{};
         akkCopy.ndNum = 1;
         akkCopy.nValue = 64;
@@ -499,7 +515,7 @@ private:
             AscendC::Fixpipe<DataT, float, AscendC::CFG_ROW_MAJOR>(
                 akkOutput, l0C, outputFix);
         }
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(tReady_[localHead]);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(tReady_[lane]);
         AscendC::SetFlag<AscendC::HardEvent::FIX_M>(fixToM_);
     }
 
@@ -525,9 +541,7 @@ private:
             if (localHead >= activeHeads) {
                 continue;
             }
-            const uint64_t slot = WorkspaceSlotBase(
-                workgroup_, localHead, Workspace::kArch22WorkgroupStride,
-                Workspace::kArch22SlotStride);
+            const uint64_t slot = PrepareSlotBase(args_.tiling, workgroup_, localHead);
             auto kBetaL1 = l1Bytes[Arch22L1::kRhsLane[headInPair]]
                                .template ReinterpretCast<float>();
             auto vBetaL1 = l1Bytes[Arch22L1::kRhsLane[headInPair] + Arch22L1::kRhsVBeta]
@@ -549,9 +563,12 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(mte2ToMte1_);
         // 两个 RHS 均已离开 GM，维持原有的提前归还协议。
         if (UseA5PreparePipeline(args_.tiling)) {
-            for (uint32_t head = 0; head < activeHeads; ++head) {
+            using namespace A5PrepareSignal;
+            const uint32_t first = pair * Shape::kHeadsPerGroup;
+            const uint32_t limit = first + Shape::kHeadsPerGroup;
+            for (uint32_t head = first; head < limit && head < activeHeads; ++head) {
                 AscendC::CrossCoreSetFlag<0x4, PIPE_MTE2>(
-                    head * A5PrepareSignal::kAivStride + freeFlagId);
+                    CubeFlag(freeFlagId, head));
             }
         } else {
             AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(freeFlagId);
@@ -563,9 +580,9 @@ private:
                 continue;
             }
             if (chunk.validRows > 32) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(tReady_[localHead]);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(tReady_[headInPair]);
             }
-            auto akkL1 = l1Bytes[L1::kHeadLane[localHead] + Arch22L1::kAkkInHeadLane]
+            auto akkL1 = l1Bytes[L1::kHeadLane[headInPair] + Arch22L1::kAkkInHeadLane]
                              .template ReinterpretCast<float>();
             auto l0A = l0ABuf_.Get<float>();
             auto l0B = l0BBuf_.Get<float>();

@@ -647,3 +647,31 @@ sow_26 的差距最大。KDA 与 GDN2 的 Prepare 为 5.352 和 21.794 ms，两�
 
 完整逐例性能、正确性状态和原始采集见
 `tests/atk/chunk_gdn2_fwd/runs/a5_prepare_optimization_20261125/round10_per_head/cannbot_full27/`。
+
+### A5 4-head Prepare 候选验证
+
+4-head 初版在 sow_13 中出现每个 chunk 的 Aqk 前 16 行被另一槽的 Q 覆盖。
+改用 GM 接收 raw score 后，错误逐位复现。让 AIV 将已就绪的 score 搬回原 V3
+计算区后，sow_13 的 Forward/Save 四个公共输出恢复逐位一致。保留 FP32 算术。
+
+在 A5 Ascend950PR_9579（CANN 9.2.1）上，CANNBot 对照同一 case 的 2-head
+GDN2，使用 3 次预热和 5 次采样。sow_04 的 Prepare 从 15.030 ms 降至
+11.703 ms。常驻两槽 b_gate 后，先执行完两槽 V3 才执行 V6 的候选虽然降低了
+AIV MTE2 计数，Prepare 却回升至 13.404 ms。恢复每槽 V3 后接 V6，Prepare
+为 11.570 ms。该版也覆盖所有序列长度为 64 整数倍的变长输入，sow_21 Prepare
+由 3.922 ms 降至 3.046 ms。
+
+在 sow_04 上，2-head 与最终 4-head 的 AIC MAC 计数分别为 5.783 和 5.798 ms，
+AIV Vector 计数分别为 6.616 和 6.658 ms，缩短的主要是计算之间的等待。
+sow_13 使用的 AIC 从 28 缩减至 16，Prepare 仍从 0.0602 ms 降至 0.0489 ms。
+
+最终候选在 sow_04/13/18/21/25 检查双标杆 CT 0.6.1 L1，attn_out 和 final_state
+全部通过，10 份输出与原 A5 DUT 逐位一致。双标杆使用固定 FLA b0de6fc 与独立 CPU
+FP64，逐例核对了输入哈希和调用配置。sow_13 另验证了 Aqk、Akk 及调用方保存量。
+
+CANNBot 全量性能覆盖 sow_01–sow_27。启用 4-head 的 21 例相对 2-head 的时延
+下降 9.82%–17.90%，中位数为 17.17%。27 例整体降幅中位数为 16.94%。对照同
+形状 KDA，GDN2 15 例更快，12 例更慢。慢例时延为 KDA 的 1.58–2.52 倍，仍高于
+1.5 倍阶段预算。全量结果保存在
+`tests/atk/chunk_gdn2_fwd/runs/a5_prepare_optimization_20261125/round14_cg4_overlap/cannbot_full27/`。
+其余 22 例在本候选上的正确性标为未测。

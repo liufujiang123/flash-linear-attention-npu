@@ -607,3 +607,17 @@ S1/S6 所需的私有 qhat/khat workspace。请求任一保存槽的调用和独
   下一工作项的 V0 等到回收才首次写私有 workspace，之前可以装载和计算。
 - 逐 head 调度保持每组 2 head 和每 AIV 1 个私有槽。满块走 FP32 raw score 直写 UB，尾块
   通过 GM 接收 raw score。Save 和采数使用原组级同步和对应数学路径。
+
+### A5 4-head 调度候选
+
+- A5 的 BF16 D128 Forward 路径在 HV 至少为 4 且所有序列均由完整 64-token
+  chunk 组成时按 4 head 分组。AIV0 负责组内 head 0/2，AIV1 负责 1/3。每个 AIV
+  先执行两槽的 V0/V1，再逐槽执行 V3/V6。C2 可在 AIV 处理第二槽 V0/V1 时
+  将第一槽的 FP32 raw score 写入 UB。
+- 每个 AIV 的两份 20 KiB raw score 分别放在 0x2C000 和 0x31000。V3 在收到就绪
+  信号后将本槽的 score 搬入原有的 compact raw 计算区。两个 FP32 b_gate 分别
+  放在 0x1C000 和 0x36000，总 UB 分配为 248 KiB。V6 从 gk 重读本槽的累计门值，
+  并复用本槽驻留的 b_gate。每个满块每 head 新增 32 KiB GM 读取。
+- 每个 AIC 继续复用两条 FP32 score L1 lane 和原有的 RHS 区。所有 C2 先分两轮
+  提交，随后两对 head 依次执行 C4/C5/C7。复用 lane 前通过 MTE1→MTE2 等待
+  上一用途的最后一次 L1 读取。各 head 独立使用 GM slot，C7 读入 RHS 后归还当对槽。

@@ -72,7 +72,9 @@ public:
         if (coreCount_ == 0) {
             return;
         }
-        pipe_->InitBuffer(ubBuf_, Arch22Ub::kUsableBytes);
+        const uint32_t ubBytes = UseA5FourHeadPipeline(args.tiling) ? Arch22Ub::kA5FourHeadBytes
+                                                                 : Arch22Ub::kUsableBytes;
+        pipe_->InitBuffer(ubBuf_, ubBytes);
         // 每种 HardEvent 有独立 ID 池。这里保留 Alloc/Release，让后续
         // 基础 API 能看到占用状态；注释给出 CANN 9.1 分配器的预期返回值。
         scalarRead_ = pipe_->AllocEventID<AscendC::HardEvent::V_S>(); // ID 0
@@ -187,7 +189,8 @@ private:
     __aicore__ inline void ProcessPerHead()
     {
         using namespace A5PrepareSignal;
-        bool usedSlot = false;
+        const uint32_t slots = UseA5FourHeadPipeline(args_.tiling) ? 2 : 1;
+        bool usedSlot[2] = {};
         const uint32_t total = TotalWorkItems(args_.tiling);
         for (uint32_t work = workgroup_; work < total; work += coreCount_) {
             uint32_t globalChunk = 0, partition = 0;
@@ -198,26 +201,35 @@ private:
             }
             uint32_t begin = 0, end = 0;
             HeadRange(args_.tiling, partition, begin, end);
-            const uint32_t valueHead = begin + aiv_;
-            if (valueHead >= end) {
-                continue;
+            for (uint16_t slot = 0; slot < slots; ++slot) {
+                const uint32_t head = slot * Shape::kAivPerAic + aiv_;
+                if (begin + head >= end) {
+                    break;
+                }
+                usedSlot[slot] = true;
+                StageV0(chunk, begin + head, head, 0);
+                StageV1(chunk, head, 0);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(kPayloadReady + slot);
             }
-            usedSlot = true;
-            StageV0(chunk, valueHead, aiv_, 0);
-            StageV1(chunk, aiv_, 0);
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(kPayloadReady);
+            for (uint16_t slot = 0; slot < slots; ++slot) {
+                const uint32_t head = slot * Shape::kAivPerAic + aiv_;
+                if (begin + head >= end) {
+                    break;
+                }
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(kScoreReady + slot);
+                StageV3(chunk, begin + head, head, 0);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(kPayloadReady + slot);
 
-            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE2>(kScoreReady);
-            StageV3(chunk, valueHead, aiv_, 0);
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(kPayloadReady);
-
-            StageV6(chunk, valueHead, aiv_, 0);
-            // C4 has acknowledged V3 before the reused ready reaches AIC.
-            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(kV3Consumed);
-            AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(kPayloadReady);
+                StageV6(chunk, begin + head, head, 0);
+                // C4 has acknowledged V3 before the reused ready reaches AIC.
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(kV3Consumed + slot);
+                AscendC::CrossCoreSetFlag<0x4, PIPE_MTE3>(kPayloadReady + slot);
+            }
         }
-        if (usedSlot) {
-            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(kSlotFree);
+        for (uint16_t slot = 0; slot < slots; ++slot) {
+            if (usedSlot[slot]) {
+                AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(kSlotFree + slot);
+            }
         }
     }
 #endif
@@ -251,6 +263,12 @@ private:
         pipe_->ReleaseEventID<AscendC::HardEvent::MTE2_V>(inputReady_[pair]);
         pipe_->ReleaseEventID<AscendC::HardEvent::V_MTE3>(outputReady_[pair]);
         pipe_->ReleaseEventID<AscendC::HardEvent::MTE3_V>(mte3ToV_[pair]);
+    }
+
+    __aicore__ inline uint32_t EraseGateOffset(uint32_t localHead) const
+    {
+        return UseA5FourHeadPipeline(args_.tiling) && A5PrepareSignal::LocalSlot(localHead) == 1
+            ? Arch22Ub::kA5SecondEraseGate : Arch22Ub::kEraseGate;
     }
 
     __aicore__ inline void StageV0(const ChunkRange &chunk, uint32_t valueHead,
@@ -291,7 +309,7 @@ private:
         LoadRows128(q,qGm_,qkOffset,chunk.validRows,qkStride);
         LoadRows128(k,kGm_,qkOffset,chunk.validRows,qkStride);
         LoadRows128(gate,gateGm_,gateOffset,chunk.validRows,gateStride);
-        auto bGate=ub[Arch22Ub::kEraseGate].template ReinterpretCast<float>();
+        auto bGate=ub[EraseGateOffset(localHead)].template ReinterpretCast<float>();
         const uint32_t vectorGateGap=args_.tiling.inputSequenceMajor?
             (args_.tiling.valueHeadNum-1)*dim*sizeof(float):0;
         LoadRows128(bGate,bGateGm_,gateOffset,chunk.validRows,vectorGateGap);
@@ -332,12 +350,11 @@ private:
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
         if (UseA5PreparePipeline(args_.tiling)) {
             // Let V0 load and compute while the previous slot drains on AIC.
-            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(A5PrepareSignal::kSlotFree);
+            AscendC::CrossCoreWaitFlag<0x4, PIPE_MTE3>(
+                A5PrepareSignal::kSlotFree + A5PrepareSignal::LocalSlot(localHead));
         }
 #endif
-        const uint64_t slot = WorkspaceSlotBase(
-            workgroup_, localHead, Workspace::kArch22WorkgroupStride,
-            Workspace::kArch22SlotStride);
+        const uint64_t slot = PrepareSlotBase(args_.tiling, workgroup_, localHead);
         AscendC::GlobalTensor<DataT> qhatContext;
         AscendC::GlobalTensor<DataT> khatContext;
         qhatContext.SetGlobalBuffer(reinterpret_cast<__gm__ DataT *>(args_.workspace + slot + Workspace::kQHat));
@@ -398,11 +415,10 @@ private:
         auto k=ub[Arch22Ub::kK].template ReinterpretCast<DataT>();
         auto temp=ub[Arch22Ub::kGateOrKMinus].template ReinterpretCast<float>();
         auto g=ub[Arch22Ub::kSharedG].template ReinterpretCast<float>();
-        auto bGate=ub[Arch22Ub::kEraseGate].template ReinterpretCast<float>();
+        auto bGate=ub[EraseGateOffset(localHead)].template ReinterpretCast<float>();
         auto scratch=ub[Arch22Ub::kSharedScratch].template ReinterpretCast<float>();
         auto factor=scratch;auto stage=scratch[7*Shape::kHeadDim];
-        const uint64_t slot=WorkspaceSlotBase(workgroup_,localHead,
-            Workspace::kArch22WorkgroupStride,Workspace::kArch22SlotStride);
+        const uint64_t slot = PrepareSlotBase(args_.tiling, workgroup_, localHead);
         AscendC::GlobalTensor<float> payload,snapshot;
         payload.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(args_.workspace+slot+Workspace::kPayload));
         const uint64_t traceBase=static_cast<uint64_t>(coreCount_)*Workspace::kArch22WorkgroupStride;
@@ -591,9 +607,7 @@ private:
         auto negX1 = ub[base + Arch22Ub::kV3NegX1].template ReinterpretCast<float>();
         auto akkPack = ub[base + Arch22Ub::kV3AkkPack]
                            .template ReinterpretCast<DataT>();
-        const uint64_t slot = WorkspaceSlotBase(
-            workgroup_, localHead, Workspace::kArch22WorkgroupStride,
-            Workspace::kArch22SlotStride);
+        const uint64_t slot = PrepareSlotBase(args_.tiling, workgroup_, localHead);
         const uint32_t active = CeilDiv(chunk.validRows, Shape::kSubChunkRows);
         uint32_t compactElements = 0;
         for (uint32_t s = 0; s < active; ++s) {
@@ -619,6 +633,12 @@ private:
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(sharedFree_);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(inputReady_[pair]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(inputReady_[pair]);
+        if (UseA5FourHeadPipeline(args_.tiling)) {
+            auto mailbox = ub[A5RawScoreOffset(args_.tiling, localHead)]
+                               .template ReinterpretCast<float>();
+            AscendC::DataCopy(raw, mailbox, compactElements);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
         // 本 Stage 一次完成因果 mask、scale、beta 和两个 32x32 叶逆，
         // 生成 Aqk/B/X0/X1/negX1/稳定 Akk；negX1 供 C5 做普通 Mmad。
         // Leaf0 区在 V3 内不被其它 buffer 使用，借给 Gather 的偏移表。
@@ -732,11 +752,9 @@ private:
         auto vBeta = ub[base + Arch22Ub::kV6VBeta].template ReinterpretCast<DataT>();
         auto g = ub[Arch22Ub::kSharedG].template ReinterpretCast<float>();
         auto scratch = ub[Arch22Ub::kSharedScratch].template ReinterpretCast<float>();
-        auto bGate=ub[Arch22Ub::kEraseGate].template ReinterpretCast<float>();
+        auto bGate=ub[EraseGateOffset(localHead)].template ReinterpretCast<float>();
         auto wGate=ub[Arch22Ub::kWriteGate].template ReinterpretCast<float>();
-        const uint64_t slot = WorkspaceSlotBase(
-            workgroup_, localHead, Workspace::kArch22WorkgroupStride,
-            Workspace::kArch22SlotStride);
+        const uint64_t slot = PrepareSlotBase(args_.tiling, workgroup_, localHead);
         AscendC::GlobalTensor<DataT> qhat;
         AscendC::GlobalTensor<DataT> khat;
         qhat.SetGlobalBuffer(reinterpret_cast<__gm__ DataT *>(args_.workspace + slot + Workspace::kQHat));
@@ -746,11 +764,12 @@ private:
         AscendC::DataCopy(kg, khat, chunk.validRows * Shape::kHeadDim);
         const uint32_t vectorGateGap=args_.tiling.inputSequenceMajor?
             (args_.tiling.valueHeadNum-1)*args_.tiling.headDim*sizeof(float):0;
-        LoadRows128(wGate,wGateGm_,RawGateInputOffset(args_.tiling,chunk,valueHead),
-                    chunk.validRows,vectorGateGap);
+        const uint64_t gateOffset = RawGateInputOffset(args_.tiling, chunk, valueHead);
+        LoadRows128(wGate, wGateGm_, gateOffset, chunk.validRows, vectorGateGap);
         const bool fullA5 = UseA5FullChunkForward(args_.tiling, chunk);
-        // On the full-chunk path, V1 and V3 leave the shared G buffer intact.
-        if (!fullA5) {
+        // Both slots retain their erase gate. The shared running gate is
+        // restored from gk while C4/C5 consume the slot's V3 outputs.
+        if (!fullA5 || UseA5FourHeadPipeline(args_.tiling)) {
             LoadRows128(g, gkGm_, HeadTensorOffset(args_.tiling, chunk, valueHead,
                         args_.tiling.headDim), chunk.validRows, 0);
         }

@@ -136,6 +136,7 @@ constexpr uint32_t kSubChunkRows = 16;
 constexpr uint32_t kSubChunkCount = 4;
 constexpr uint32_t kHeadsPerGroup = 2;
 constexpr uint32_t kAivPerAic = 2;
+constexpr uint32_t kA5FourHeadGroup = 4;
 constexpr uint32_t kBf16MatrixBytes = 0x4000;    // [64,128] * BF16
 constexpr uint32_t kGateMatrixBytes = 0x8000;    // [64,128] * FP32
 constexpr uint32_t kScoreMatrixBytes = 0x4000;   // [64,64] * FP32
@@ -313,6 +314,15 @@ constexpr uint32_t kPrivateBase[2] = {0x00000, 0x1C000};
 constexpr uint32_t kSharedBase = 0x12000;
 constexpr uint32_t kSharedG = kSharedBase;
 constexpr uint32_t kSharedScratch = kSharedBase + 0x8000;
+
+// A5 four-head groups reserve two compact scores and keep both erase gates.
+// V6 restores the running gate from gk in the original shared area.
+constexpr uint32_t kFullGateBytes = Shape::kChunkRows * Shape::kHeadDim * sizeof(float);
+constexpr uint32_t kA5RawScoreBase = kWriteGate + kFullGateBytes;
+constexpr uint32_t kA5SecondEraseGate =
+    kA5RawScoreBase + 2 * Workspace::kArch22RawScoreBytes;
+constexpr uint32_t kA5FourHeadBytes = kA5SecondEraseGate + kFullGateBytes;
+static_assert(kA5FourHeadBytes <= Arch35Ub::kCapacity);
 
 constexpr uint32_t kQ = 0x0000;
 constexpr uint32_t kK = 0x4000;

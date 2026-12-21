@@ -27,6 +27,30 @@ __aicore__ inline bool UseA5FullChunkForward(const PrepareRuntimeTiling &tiling,
     return UseA5PreparePipeline(tiling) && chunk.validRows == Shape::kChunkRows;
 }
 
+__aicore__ inline bool UseA5FourHeadPipeline(const PrepareRuntimeTiling &tiling)
+{
+    return UseA5PreparePipeline(tiling) &&
+           tiling.headsPerPartition == Shape::kA5FourHeadGroup;
+}
+
+__aicore__ inline uint64_t PrepareSlotBase(const PrepareRuntimeTiling &tiling,
+                                           uint32_t workgroup, uint32_t localHead)
+{
+    const uint32_t lanes = UseA5FourHeadPipeline(tiling) ? Shape::kA5FourHeadGroup
+                                                       : Workspace::kArch22SlotCount;
+    return (static_cast<uint64_t>(workgroup) * lanes + localHead) * Workspace::kArch22SlotStride;
+}
+
+__aicore__ inline uint32_t A5RawScoreOffset(const PrepareRuntimeTiling &tiling,
+                                           uint32_t localHead)
+{
+    if (UseA5FourHeadPipeline(tiling)) {
+        return Arch22Ub::kA5RawScoreBase +
+            (localHead / Shape::kAivPerAic) * Workspace::kArch22RawScoreBytes;
+    }
+    return Arch22Ub::kPrivateBase[0] + Arch22Ub::kV3CompactRaw;
+}
+
 // An AIV addresses its own flags. The AIC selects AIV1 by adding 16.
 namespace A5PrepareSignal {
 constexpr uint16_t kPayloadReady = 0;
@@ -34,6 +58,16 @@ constexpr uint16_t kScoreReady = 2;
 constexpr uint16_t kSlotFree = 4;
 constexpr uint16_t kV3Consumed = 6;
 constexpr uint16_t kAivStride = 16;
+
+__aicore__ inline uint16_t LocalSlot(uint32_t localHead)
+{
+    return localHead / Shape::kAivPerAic;
+}
+
+__aicore__ inline uint16_t CubeFlag(uint16_t flag, uint32_t localHead)
+{
+    return (localHead % Shape::kAivPerAic) * kAivStride + flag + LocalSlot(localHead);
+}
 } // namespace A5PrepareSignal
 
 __aicore__ inline uint32_t CeilDiv(uint32_t value, uint32_t divisor)
@@ -79,10 +113,7 @@ __aicore__ inline uint32_t WorkEnd(uint32_t total, uint32_t rank,
 __aicore__ inline bool UseHeadSplit(
     const PrepareRuntimeTiling &tiling)
 {
-    const uint32_t chunkWork = tiling.isVarLen
-                                   ? tiling.totalChunks
-                                   : tiling.batch * tiling.totalChunks;
-    return true; // Always partition by two value heads (design CG=2).
+    return true; // Prepare always partitions value heads into groups.
 }
 
 __aicore__ inline uint32_t HeadPartitionCount(

@@ -61,6 +61,7 @@ ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
     !lower||!std::isfinite(*lower)||!norm||!gate||!safe||!exp ||
     (*gate&&*safe&&(*lower < -5 || *lower >= 0))) return ge::GRAPH_FAILED;
  uint64_t seq=b, chunks=(s+63)/64; bool varlen=false;
+ bool fullChunks=s%Gdn2Prepare::Shape::kChunkRows==0;
  const auto *cu=c->GetOptionalInputTensor(PREPARE_INPUT_CU_SEQLENS);
  if(cu && cu->GetStorageShape().GetShapeSize()>0) {
   const int64_t n=cu->GetStorageShape().GetShapeSize();
@@ -69,7 +70,9 @@ ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
   varlen=true; seq=n-1; chunks=0;
   for(int64_t i=0;i<n-1;++i) {
    if(data[i+1]<data[i] || data[i]<0) return ge::GRAPH_FAILED;
-   chunks+=(data[i+1]-data[i]+63)/64;
+   const uint64_t length=static_cast<uint64_t>(data[i+1]-data[i]);
+   chunks+=(length+Gdn2Prepare::Shape::kChunkRows-1)/Gdn2Prepare::Shape::kChunkRows;
+   fullChunks=fullChunks&&length%Gdn2Prepare::Shape::kChunkRows==0;
   }
  }
  const auto *ci=c->GetOptionalInputTensor(PREPARE_INPUT_CHUNK_INDICES);
@@ -99,16 +102,22 @@ ge::graphStatus Tiling4ChunkGdn2FwdPrepare(gert::TilingContext *c) {
   }
  }
  platform_ascendc::PlatformAscendC platform(c->GetPlatformInfo());
- const uint64_t work=(varlen?chunks:static_cast<uint64_t>(b)*chunks)*((hv+1)/2);
+ const bool a5=platform.GetCurNpuArch()==NpuArch::DAV_3510;
+ const uint64_t chunkWork=varlen?chunks:static_cast<uint64_t>(b)*chunks;
+ constexpr uint32_t cg4=Gdn2Prepare::Shape::kA5FourHeadGroup;
+ const bool fourHeads=a5&&forwardOnly&&dataType==ge::DT_BF16&&
+  dim==Gdn2Prepare::Shape::kHeadDim&&fullChunks&&hv>=cg4;
+ const uint32_t groupWidth=fourHeads?cg4:Gdn2Prepare::Shape::kHeadsPerGroup;
+ const uint64_t work=chunkWork*((hv+groupWidth-1)/groupWidth);
  const uint32_t cores=static_cast<uint32_t>(std::min<uint64_t>(platform.GetCoreNumAic(),work));
  if(work>UINT32_MAX || cores==0) return ge::GRAPH_FAILED;
- const bool a5=platform.GetCurNpuArch()==NpuArch::DAV_3510;
  // All platforms use the FP32 score/inverse/RHS GM relay contract.
  const uint64_t traceBytes=*stop!=7?work*(512+(*stop>=1?2*0x24000:0)+(*stop>=2?2*0x5000:0)+(*stop>=3?2*0x7000:0)+(*stop>=5?2*0x1000:0)+(*stop>=6?2*0x10000:0)):0;
- const uint64_t ws=platform.GetLibApiWorkSpaceSize()+static_cast<uint64_t>(cores)*2*0x45400+traceBytes;
+ const uint64_t ws=platform.GetLibApiWorkSpaceSize()+
+  static_cast<uint64_t>(cores)*groupWidth*Gdn2Prepare::Workspace::kArch22SlotStride+traceBytes;
  ChunkGdn2FwdPrepareTilingData t;
  t.set_batch(b);t.set_seqNum(seq);t.set_seqLen(s);t.set_qkHeadNum(hk);t.set_valueHeadNum(hv);t.set_headDim(dim);
- t.set_totalChunks(chunks);t.set_usedCoreNum(cores);t.set_headsPerPartition(2);
+ t.set_totalChunks(chunks);t.set_usedCoreNum(cores);t.set_headsPerPartition(groupWidth);
  t.set_stopStage(*stop);t.set_epsilon(*eps);t.set_lowerBound(*lower);t.set_scale(*scale);
  t.set_isVarLen(varlen);t.set_inputSequenceMajor(sequenceMajor);t.set_hasDtBias(hasDt);
  t.set_forwardOnly(forwardOnly);
